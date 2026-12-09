@@ -32,16 +32,50 @@ def _load_env() -> None:
         pass
 
 
-def load_prices(symbols, start="2004-01-01", end="2026-07-01") -> pd.DataFrame:
+class PriceUnread(RuntimeError):
+    """A symbol's prices could not be read, after retries. Raised instead of dropping the column: on 2026-12-07 a failed
+    Tiingo fetch (most likely its hourly request limit, used up by the Trading Agent nightly in the same hour) was skipped
+    silently, and alloc_status crashed later with KeyError 'DBC'."""
+
+    def __init__(self, symbol: str, reason: str) -> None:
+        super().__init__(f"{symbol} price unread ({reason})")
+        self.symbol, self.reason = symbol, reason
+
+
+def _why(ex: Exception) -> str:
+    """the reason in a few words: the HTTP status when there is one (429 = Tiingo's request limit)"""
+    code = getattr(getattr(ex, "response", None), "status_code", None)
+    if code:
+        return f"HTTP {code}" + (": Tiingo's request limit" if code == 429 else "")
+    return f"{type(ex).__name__}: {str(ex)[:80]}"
+
+
+def load_prices(symbols, start="2004-01-01", end="2026-07-01", tries=3, waits_429=(20, 60)) -> pd.DataFrame:
+    """Adjusted closes, one column per symbol. A failed fetch is retried (a short wait, longer on HTTP 429); a symbol that
+    still fails, or comes back with no rows, raises PriceUnread naming it: every caller needs all of them. Stops at the
+    first unread symbol, so the worst case waits ~80 s."""
+    import time
     prov = TiingoProvider()
     from datetime import datetime
     s, e = datetime.fromisoformat(start), datetime.fromisoformat(end)
     cols = {}
     for sym in symbols:
-        try:
-            cols[sym] = prov.daily_bars(sym, s, e)["c"]
-        except Exception:
-            pass
+        last = None
+        for k in range(tries):
+            try:
+                c = prov.daily_bars(sym, s, e)["c"]
+            except Exception as ex:  # noqa: BLE001
+                last = ex
+                if k < tries - 1:
+                    is429 = getattr(getattr(ex, "response", None), "status_code", None) == 429
+                    time.sleep(waits_429[min(k, len(waits_429) - 1)] if is429 else 5)
+                continue
+            if c.dropna().empty:
+                raise PriceUnread(sym, f"Tiingo returned no rows for {start}..{end}")
+            cols[sym] = c
+            break
+        else:
+            raise PriceUnread(sym, f"{_why(last)}, {tries} tries")
     return pd.DataFrame(cols).sort_index()
 
 

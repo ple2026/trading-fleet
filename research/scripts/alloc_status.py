@@ -16,6 +16,7 @@ day; RESIZE when the dial has drifted past the band; plus gate-flip notices.
 from __future__ import annotations
 
 import json
+import sys
 from datetime import datetime
 
 import numpy as np
@@ -25,7 +26,7 @@ from research.scripts.alloc_agent import (
     _load_env, build_planes, load_index, run_alloc,
     SIGMA_TGT, VOL_WIN, BAND, LMAX, REB_FLOOR, TD,
 )
-from research.scripts.trend_trades import UNIVERSE, load_prices, weight_path
+from research.scripts.trend_trades import UNIVERSE, PriceUnread, load_prices, weight_path
 
 OUT = "data/alloc-status.json"
 W_CORE, W_TREND = 0.6, 0.4
@@ -63,8 +64,14 @@ def main() -> None:
         desired = max(desired, min(REB_FLOOR, LMAX))
 
     cool = bool(cool_d.iloc[-1])
-    # trend sleeve current weights
-    px = load_prices(UNIVERSE)
+    # trend sleeve current weights. (2026-12-08) Read to tonight: load_prices' default end (2026-07-01) had frozen these
+    # weights at July 2026 while the status said as_of tonight. An unread price stops the run with one line and leaves the
+    # last good data/alloc-status.json in place (the dashboard flags it stale) instead of a KeyError traceback
+    try:
+        px = load_prices(UNIVERSE, end=end)
+    except PriceUnread as ex:
+        print(f"ALLOC status: {ex} — data/alloc-status.json not rewritten", file=sys.stderr)
+        sys.exit(1)
     tw = weight_path(px).iloc[-1]
 
     # paper track: 60/40 book vs QQQ, trailing 12m
@@ -74,7 +81,10 @@ def main() -> None:
     j = pd.DataFrame({"c": core.pct_change(), "t": trend_r}).dropna()
     book = (1 + W_CORE * j["c"] + W_TREND * j["t"]).cumprod()
     ret12 = float(book.iloc[-1] / book.iloc[-min(252, len(book))] - 1)
-    q12 = float(idx.iloc[-1] / idx.iloc[-252] - 1)
+    # (2026-12-08) QQQ over the SAME window as the book: the trend sleeve's paper record (data/trend_noeq_oos_equity.csv, a
+    # research run) ends 2026-07-01, so the book's 12 months ended there while QQQ's were counted to tonight
+    b0, b1_ = book.index[-min(252, len(book))], book.index[-1]
+    q12 = float(idx.asof(b1_) / idx.asof(b0) - 1)
     dd = float(((book - book.cummax()) / book.cummax()).min())
 
     # the operator ACTION flag
@@ -103,7 +113,9 @@ def main() -> None:
             "QQQ_equiv": round(W_CORE * lev_held * 100, 1),
             **{s: round(W_TREND * float(tw[s]) * 100, 1) for s in UNIVERSE},
         },
+        "trend_prices_as_of": str(px.index[-1].date()),
         "paper": {
+            "as_of": str(b1_.date()),   # the paper record's last day (the trend sleeve's research file ends 2026-07-01)
             "book_equity_per_100k_2007": round(float(book.iloc[-1]) * 100_000, 0),
             "ret_12m_pct": round(ret12 * 100, 1),
             "qqq_ret_12m_pct": round(q12 * 100, 1),
