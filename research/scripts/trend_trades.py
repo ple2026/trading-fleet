@@ -50,6 +50,28 @@ def _why(ex: Exception) -> str:
     return f"{type(ex).__name__}: {str(ex)[:80]}"
 
 
+CACHE_DIR = "data/tiingo"  # TiingoProvider's default cache folder (relative to the repo root, as the scripts run)
+
+
+def load_cached_prices(symbols, start="2004-01-01", end="2026-07-01") -> pd.DataFrame:
+    """load_prices' adjusted closes from TiingoProvider's parquet cache alone (no network): the cache as the last good fetch
+    left it, cut to start..end the way TiingoProvider.daily_bars cuts it. Raises PriceUnread for a symbol with no cache file or
+    no rows in the window."""
+    from pathlib import Path
+    s, e = pd.Timestamp(start), pd.Timestamp(end)
+    cols = {}
+    for sym in symbols:
+        f = Path(CACHE_DIR) / f"{sym.upper()}.parquet"
+        if not f.exists():
+            raise PriceUnread(sym, "no cached prices")
+        c = pd.read_parquet(f)["c"]
+        c = c.loc[(c.index >= s) & (c.index <= e)]
+        if c.dropna().empty:
+            raise PriceUnread(sym, f"no cached rows for {start}..{end}")
+        cols[sym] = c
+    return pd.DataFrame(cols).sort_index()
+
+
 def load_prices(symbols, start="2004-01-01", end="2026-07-01", tries=3, waits_429=(20, 60)) -> pd.DataFrame:
     """Adjusted closes, one column per symbol. A failed fetch is retried (a short wait, longer on HTTP 429); a symbol that
     still fails, or comes back with no rows, raises PriceUnread naming it: every caller needs all of them. Stops at the

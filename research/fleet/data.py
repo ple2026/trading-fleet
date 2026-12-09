@@ -177,8 +177,13 @@ class TiingoProvider:
             if cached is None:
                 cached = fetched
             elif not fetched.empty:
-                cached = pd.concat([cached, fetched]).sort_index()
-                cached = cached[~cached.index.duplicated(keep="last")]
+                # (2026-12-08) the fetched window REPLACES the cached rows inside it. The old merge (concat -> sort_index ->
+                # duplicated(keep="last")) sorted with an unstable sort, so on a date in both it kept the cached or the fetched
+                # row at random: each time a dividend re-based Tiingo's adjusted history, the cache mixed two bases day by day
+                # (12-08: IEF and TLT ~1,140 days, DBC 836, UUP 88; IEF's yearly vol 14% vs 6.7% clean). Rows outside the
+                # window are kept as they were.
+                outside = cached[(cached.index < start) | (cached.index > end)]
+                cached = pd.concat([outside, fetched]).sort_index()
             if cached is not None and not cached.empty:
                 cached.to_parquet(cache)
         if cached is None or cached.empty:

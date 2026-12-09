@@ -26,16 +26,56 @@ from research.scripts.alloc_agent import (
     _load_env, build_planes, load_index, run_alloc,
     SIGMA_TGT, VOL_WIN, BAND, LMAX, REB_FLOOR, TD,
 )
-from research.scripts.trend_trades import UNIVERSE, PriceUnread, load_prices, weight_path
+from research.scripts.trend_trades import UNIVERSE, PriceUnread, load_cached_prices, load_prices, weight_path
 
 OUT = "data/alloc-status.json"
 W_CORE, W_TREND = 0.6, 0.4
+
+
+def _fail(why: str) -> None:
+    print(f"ALLOC status: {why} — data/alloc-status.json not rewritten", file=sys.stderr)
+    sys.exit(1)
+
+
+def trend_prices_from_cache(unread: PriceUnread, sessions: pd.DatetimeIndex, end: str):
+    """(2026-12-08) Tiingo unread tonight (on 12-07 most likely its hourly request limit, which the Trading Agent nightly uses up
+    in the same hour). The trend sleeve's weights change only on a month's first session, set from prices up to the session
+    before it (weight_path), so the price cache an earlier night left gives the same weights if it reaches that session.
+    sessions = the market's sessions to tonight (QQQ's). Returns (prices, source line): the cache, plus this month's first
+    session as an empty row when the cache holds none of this month (so weight_path sets this month's weights from the rows
+    before it). Prints one line and exits 1 if the cache falls short (the last good data/alloc-status.json stays)."""
+    try:
+        px = load_cached_prices(UNIVERSE, end=end)
+    except PriceUnread as ex:
+        _fail(f"{unread}; the price cache can't stand in: {ex}")
+    now = sessions[-1]
+    m0 = sessions[(sessions.year == now.year) & (sessions.month == now.month)][0]
+    need = sessions[sessions < m0][-1]
+    have = min(px[c].last_valid_index() for c in px.columns)
+    if have < need:
+        _fail(f"{unread}; the price cache ends {have.date()}, before {need.date()} "
+              f"(this month's trend weights are set from prices to that session)")
+    if px.index[-1] < m0:
+        px = px.reindex(px.index.append(pd.DatetimeIndex([m0])))
+    print(f"ALLOC status: ⚠ {unread} — trend weights from the price cache to {have.date()} "
+          f"(this month's weights are set from prices to {need.date()}, so they are unchanged)")
+    return px, f"price cache to {have.date()} (Tiingo unread tonight: {unread})"
 
 
 def main() -> None:
     _load_env()
     start, end = "1999-03-10", datetime.now().strftime("%Y-%m-%d")
     idx = load_index("qqq", start, end)
+    # trend sleeve current weights. (2026-12-08) Read to tonight: load_prices' default end (2026-07-01) had frozen these
+    # weights at July 2026 while the status said as_of tonight. An unread price falls back to the price cache when that gives
+    # the same weights (trend_prices_from_cache), else stops the run with one line and leaves the last good
+    # data/alloc-status.json in place (the dashboard flags it stale) instead of a KeyError traceback. Read BEFORE
+    # build_planes: it reads data/tiingo/IEF.parquet (the defensive leg), which this fetch refreshes
+    try:
+        px = load_prices(UNIVERSE, end=end)
+        trend_src = "Tiingo, tonight"
+    except PriceUnread as ex:
+        px, trend_src = trend_prices_from_cache(ex, idx.index, end)
     rf_d, def_d, cool_d = build_planes(idx, start, end)
     core, diag = run_alloc(idx, rf_d, def_d, cool_d,
                            use_dial=True, use_def=True, use_reb=True)
@@ -64,14 +104,6 @@ def main() -> None:
         desired = max(desired, min(REB_FLOOR, LMAX))
 
     cool = bool(cool_d.iloc[-1])
-    # trend sleeve current weights. (2026-12-08) Read to tonight: load_prices' default end (2026-07-01) had frozen these
-    # weights at July 2026 while the status said as_of tonight. An unread price stops the run with one line and leaves the
-    # last good data/alloc-status.json in place (the dashboard flags it stale) instead of a KeyError traceback
-    try:
-        px = load_prices(UNIVERSE, end=end)
-    except PriceUnread as ex:
-        print(f"ALLOC status: {ex} — data/alloc-status.json not rewritten", file=sys.stderr)
-        sys.exit(1)
     tw = weight_path(px).iloc[-1]
 
     # paper track: 60/40 book vs QQQ, trailing 12m
@@ -113,7 +145,8 @@ def main() -> None:
             "QQQ_equiv": round(W_CORE * lev_held * 100, 1),
             **{s: round(W_TREND * float(tw[s]) * 100, 1) for s in UNIVERSE},
         },
-        "trend_prices_as_of": str(px.index[-1].date()),
+        "trend_prices_as_of": str(px.dropna(how="all").index[-1].date()),
+        "trend_prices_source": trend_src,
         "paper": {
             "as_of": str(b1_.date()),   # the paper record's last day (the trend sleeve's research file ends 2026-07-01)
             "book_equity_per_100k_2007": round(float(book.iloc[-1]) * 100_000, 0),
